@@ -10178,6 +10178,13 @@ impl Host {
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {
+            // RX 9070 with Smart Access Memory on: `GPU_UPLOAD` heaps made the
+            // rooms render dark and frames slower (cool_fox runs base-rebar /
+            // zc-noupload2), so they are used only with `VICTORY_GPU_UPLOAD=1`.
+            if !std::env::var_os("VICTORY_GPU_UPLOAD").is_some_and(|v| v == "1") {
+                tracing::info!(supported = false, "card memory the CPU maps: not used (VICTORY_GPU_UPLOAD=1 to allow)");
+                return false;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
             // SAFETY: writes `options` of the given size.
             let ok = unsafe {

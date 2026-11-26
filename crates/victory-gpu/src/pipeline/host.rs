@@ -411,6 +411,77 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Shader hashes whose pipelines are never handed to the host's driver
+/// (RX 9070 / RDNA 4: shaders that crash AMD's compiler inside
+/// amdxc64.dll). One 16-digit hash per line of the file named by
+/// `VICTORY_SKIP_FILE`, else `skip-pipelines.txt` beside the executable
+/// (`#` starts a comment), plus `VICTORY_LEAVE_OUT` (comma separated). A
+/// crash names its pipeline in the last "making host pipeline" line its
+/// thread logged.
+fn skip_list() -> &'static [String] {
+    static HASHES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    HASHES.get_or_init(|| {
+        let mut text = std::env::var("VICTORY_LEAVE_OUT").unwrap_or_default().replace(',', "\n");
+        let file = std::env::var_os("VICTORY_SKIP_FILE").map(std::path::PathBuf::from).or_else(|| {
+            std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("skip-pipelines.txt")))
+        });
+        if let Some(file) = &file
+            && let Ok(listed) = std::fs::read_to_string(file)
+        {
+            text.push('\n');
+            text.push_str(&listed);
+        }
+        let mut hashes = Vec::new();
+        for line in text.lines() {
+            let hash = line.split('#').next().unwrap_or("").trim();
+            if hash.is_empty() {
+                continue;
+            }
+            if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                hashes.push(hash.to_ascii_lowercase());
+            } else {
+                tracing::warn!(hash, "skip list: expected a 16-digit shader hash");
+            }
+        }
+        tracing::info!(?file, count = hashes.len(), ?hashes, "host pipeline skip list");
+        hashes
+    })
+}
+
+/// Whether some compute shader of `shaders` holds `name`.
+fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+}
+
+/// Why `shaders` are not handed to the driver at all, if they are not.
+/// - on the skip list ([`skip_list`]);
+/// - `VICTORY_ACTIVATE_RAYS=0`: the title's `CS_ScreenProbes_ActivateRays`,
+///   which AMD's compiler never finishes without the clean-up passes
+///   (`VICTORY_SHADER_OPT=0`);
+/// - `VICTORY_RT_RESOLVE=0` while `VICTORY_BVH_BUILDER` is not `1`: the
+///   about 1,000 `CS_RaytracingResolve` programs (5-9 s of AMD's compiler
+///   each), which shade ray hits that do not exist with the builder off.
+fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    static FLAGS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (rays_out, resolve_out) = *FLAGS.get_or_init(|| {
+        let off = |name: &str| std::env::var_os(name).is_some_and(|v| v == "0");
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        (off("VICTORY_ACTIVATE_RAYS"), off("VICTORY_RT_RESOLVE") && !builder)
+    });
+    let list = skip_list();
+    if !list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| *h == s.hash)) {
+        Some("on the skip list (skip-pipelines.txt), left out")
+    } else if rays_out && named(shaders, b"CS_ScreenProbes_ActivateRays") {
+        Some("CS_ScreenProbes_ActivateRays, left out (VICTORY_ACTIVATE_RAYS=0)")
+    } else if resolve_out && named(shaders, b"CS_RaytracingResolve") {
+        Some("shades ray-tracing hits, left out (VICTORY_RT_RESOLVE=0)")
+    } else {
+        None
+    }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
@@ -418,6 +489,14 @@ impl HostPipeline {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
+        if let Some(why) = left_out(shaders) {
+            tracing::info!(?shaders, "host pipeline {why}");
+            return refuse(why, shaders);
+        }
+        // Before the driver sees it: a crash inside the driver's compiler
+        // names its pipeline in the last such line of the crashing thread.
+        let thread = std::thread::current();
+        tracing::info!(?shaders, thread = thread.name().unwrap_or("?"), "making host pipeline");
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),

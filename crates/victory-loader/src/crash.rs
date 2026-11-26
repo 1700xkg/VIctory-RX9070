@@ -597,10 +597,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push_str(&l);
         text.push('\n');
     };
+    let thread = std::thread::current();
     line(format!(
-        "VIctory: {what} {:#010x} at {}{detail}",
+        "VIctory: {what} {:#010x} at {}{detail} on thread {:?}",
         code as u32,
-        locate(at)
+        locate(at),
+        thread.name().unwrap_or("?")
     ));
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",

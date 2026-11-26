@@ -1,0 +1,3 @@
+# Shaders that crash AMD's compiler on the RX 9070. One 16-digit hash per line; # starts a comment.
+f16876929fa64f9f  # compute, 5 samplers: amdxc64.dll+0x861b9f at every clean-up setting (Claude Code test)
+c1eee35dbc50a9ef  # CS_UpdateSkinnedAttachMeshTreeParticles: amdxc64.dll+0x861b9f at every setting (Claude Code test)
