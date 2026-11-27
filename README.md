@@ -1,5 +1,34 @@
 # VIctory on an RX 7900 XTX
 
+## RX 9070 changes
+
+This is [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)
+(`a-publier` at 4eb6cfd) with three changes for the Radeon RX 9070 (RDNA 4).
+All credit for everything else goes to Belobug, avatarmanz, Marvisak and the
+other upstream contributors; the original README follows unchanged.
+
+Tested on Ryzen 5 5600X + RX 9070: about 111 ms a frame instead of 125 ms, and
+no crashes in 15 minutes of play.
+
+- **Skip list for shaders that crash AMD's compiler** (`crates/victory-gpu/src/pipeline/host.rs`).
+  Pipelines whose shader hash is listed are never handed to the driver. The list
+  is `skip-pipelines.txt` beside the executable, or the file named by
+  `VICTORY_SKIP_FILE`, plus any comma-separated hashes in `VICTORY_LEAVE_OUT`.
+  One 16-digit hash per line; `#` starts a comment. `VICTORY_ACTIVATE_RAYS=0`
+  leaves out `CS_ScreenProbes_ActivateRays`, and `VICTORY_RT_RESOLVE=0` leaves
+  out the `CS_RaytracingResolve` programs while `VICTORY_BVH_BUILDER` is not `1`.
+  Each pipeline is logged as "making host pipeline" before the driver compiles
+  it, so a crash names its shader. Upstream's PR #324 fixes the
+  `CS_RaytracingResolve` crashes, but shader `f16876929fa64f9f` still crashes
+  the RX 9070 compiler on 4eb6cfd, so the skip list is still needed. The
+  included `skip-pipelines.txt` lists the two known crashing shaders.
+- **`VICTORY_GPU_UPLOAD` switch** (`crates/victory-gpu/src/host.rs`).
+  `GPU_UPLOAD` (Resizable BAR) heaps are used only with `VICTORY_GPU_UPLOAD=1`.
+  On an RX 9070 with Smart Access Memory on, they made rooms render dark and
+  frames slower.
+- **Crash reports name the crashing thread** (`crates/victory-loader/src/crash.rs`).
+
+
 A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files the user supplies.
 
