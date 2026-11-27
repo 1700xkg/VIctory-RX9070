@@ -1586,6 +1586,34 @@ fn fills(desc: &ResourceDesc) -> bool {
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// What a view's resource is, for `VICTORY_LIST_VIEWS` (`crate::draw`):
+/// dimension, size, levels, format and flags as the title described it,
+/// where its memory is, whether the title placed it, and whether its host
+/// copy takes its contents from title memory ([`fills`]) or the host wrote
+/// it by a copy.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn describe(this: This) -> String {
+    if this.is_null() {
+        return "no resource".into();
+    }
+    let r = resource(this);
+    let d = &r.desc;
+    format!(
+        "resource {this:?} dim {} {}x{}x{} levels {} format {} flags {:#x} memory {:#x} placed {} title-filled {} host-copied {}",
+        d.dimension,
+        d.width,
+        d.height,
+        d.depth_or_array_size,
+        d.mip_levels,
+        d.format,
+        d.flags,
+        r.data() as usize,
+        r.host.placed.load(std::sync::atomic::Ordering::Relaxed),
+        fills(d),
+        crate::texture::host_wrote(this as usize),
+    )
+}
+
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {

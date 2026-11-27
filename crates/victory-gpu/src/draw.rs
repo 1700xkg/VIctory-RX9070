@@ -252,6 +252,113 @@ pub(crate) enum UavClear {
 /// every power of two).
 static UAV_CLEARS: AtomicU64 = AtomicU64::new(0);
 
+/// Diagnostics: the pipelines whose first [`LISTED_DISPATCHES`] draws or
+/// dispatches log every view they read or write, one line each (what the
+/// resource is, whether the title placed it, whether its host copy is filled
+/// from title memory): `VICTORY_LIST_VIEWS`, shader hash prefixes separated
+/// by commas, matched against any shader of the pipeline. None by default.
+/// For finding where a pass's results go (the FidelityFX upscaler's
+/// history, whose foliage stays unresolved).
+#[cfg(feature = "diagnostics")]
+fn list_views() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("VICTORY_LIST_VIEWS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    })
+}
+
+/// Draws or dispatches listed per pipeline ([`list_views`]): a few frames'
+/// worth, to see what one frame writes and the next reads.
+#[cfg(feature = "diagnostics")]
+const LISTED_DISPATCHES: u32 = 4;
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The thread binds a draw or dispatch whose views are listed.
+    static LISTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, [`readable`] lists the views of the draw or dispatch
+/// being bound, if [`list_views`] names its pipeline.
+#[cfg(feature = "diagnostics")]
+struct ListingViews;
+
+#[cfg(feature = "diagnostics")]
+impl ListingViews {
+    fn start(p: &HostPipeline, compute: bool) -> Option<ListingViews> {
+        let wanted = list_views();
+        if wanted.is_empty() {
+            return None;
+        }
+        let name = p.name.to_ascii_lowercase();
+        if !wanted.iter().any(|w| name.contains(w.as_str())) {
+            return None;
+        }
+        static SEEN: std::sync::Mutex<Option<std::collections::HashMap<usize, u32>>> = std::sync::Mutex::new(None);
+        let key = p.pso.as_raw() as usize;
+        let n = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let count = seen.get_or_insert_with(Default::default).entry(key).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if n > LISTED_DISPATCHES {
+            return None;
+        }
+        tracing::info!(
+            pipeline = format_args!("{key:#x}"),
+            compute,
+            n,
+            frame = crate::host::moment() >> 32,
+            "views of {} (VICTORY_LIST_VIEWS):",
+            p.name
+        );
+        LISTING.set(true);
+        Some(ListingViews)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for ListingViews {
+    fn drop(&mut self) {
+        LISTING.set(false);
+    }
+}
+
+/// One view of a listed draw or dispatch ([`list_views`]), as `readable`
+/// is given it and as the host takes it (`placed`: the resource made for a
+/// view the title placed in memory itself).
+#[cfg(feature = "diagnostics")]
+fn list_view(kind: ResourceType, view: &View, placed: Option<&View>) {
+    let what = |v: &View| match v {
+        View::Shader(r, d) => format!("shader view of {} view words {d:?}", crate::resource::describe(*r as This)),
+        View::Unordered(r, c, d) => {
+            format!("unordered view of {} counter {c:#x} view words {d:?}", crate::resource::describe(*r as This))
+        }
+        View::Constant(a, s) => format!("constant buffer {a:#x}+{s}"),
+        View::Placed(unordered, resource, d) => format!(
+            "PLACED {} view at {:#x}: resource words {resource:?} view words {:?}",
+            if *unordered { "unordered" } else { "shader" },
+            u64::from(d[10]) | u64::from(d[11]) << 32,
+            &d[..10]
+        ),
+        View::Sampler(..) | View::ConsoleSampler(..) => "sampler".into(),
+    };
+    let mut text = format!("{kind:?}: {}", what(view));
+    if let Some(p) = placed {
+        text.push_str(&format!(" -> taken as {}", what(p)));
+    }
+    if let Some((_, address, len)) = crate::descriptor::host::buffer_copy(view) {
+        text.push_str(&format!(" buffer range {address:#x}+{len:#x}"));
+    }
+    tracing::info!("  view {text}");
+}
+
 /// A run of indirect records clamped in one pass ([`windows`]): the host
 /// copy they came from (its number), their kind and stride, the offset of
 /// the first in that copy, how many, and the list's scratch buffer that
@@ -1671,6 +1778,23 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        #[cfg(feature = "diagnostics")]
+        let _listing = ListingViews::start(p, compute);
+        #[cfg(feature = "diagnostics")]
+        if _listing.is_some() {
+            // Root views are bound by address, not through `readable`.
+            for stage in &p.stages {
+                let roots = [("cbv", &stage.root_cbvs), ("srv", &stage.root_srvs), ("uav", &stage.root_uavs)];
+                for (what, slots) in roots {
+                    for &(slot, _) in slots.iter() {
+                        if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
+                            let host = crate::shadow::find(*address, 1).map(|s| (s.gpu(*address), s.left(*address)));
+                            tracing::info!("  view root {what} {slot}: {address:#x}, host copy (address, bytes left) {host:#x?}");
+                        }
+                    }
+                }
+            }
+        }
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -4477,6 +4601,10 @@ impl RecordHash {
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
+    #[cfg(feature = "diagnostics")]
+    if LISTING.get() {
+        list_view(kind, view, placed.as_ref());
+    }
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
