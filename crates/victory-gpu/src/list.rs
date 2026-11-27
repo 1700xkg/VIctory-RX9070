@@ -1439,6 +1439,78 @@ extern "system" fn clear_dsv(
     let _ = (this, handle, flags, depth, stencil, count, rects);
 }
 
+/// The view a clear of an unordered access view names: the record at its
+/// handle in a heap the card does not see, else at its shader-visible one
+/// (both are title memory).
+pub(crate) fn uav_clear_view(gpu: u64, cpu: u64) -> Option<crate::descriptor::View> {
+    crate::descriptor::view(cpu).or_else(|| crate::descriptor::view(gpu))
+}
+
+/// `ClearUnorderedAccessViewUint(shader-visible handle, handle, resource,
+/// values, count, rects)` (0x1a8): the title's FidelityFX upscaler resets
+/// its state with it. The view is the one the title's descriptor names
+/// ([`uav_clear_view`]); the resource passed is that view's
+/// ([`crate::draw::State::clear_uav`]).
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    _resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: the title passes four values (null is tolerated).
+    let Some(&values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    clear_uav(this, uav_clear_view(gpu, cpu), crate::draw::UavClear::Uint(values), count, rects);
+}
+
+/// `ClearUnorderedAccessViewFloat(...)` (0x1b0): as [`clear_uav_uint`].
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    _resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: as above.
+    let Some(&values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    clear_uav(this, uav_clear_view(gpu, cpu), crate::draw::UavClear::Float(values), count, rects);
+}
+
+/// Both clears, with the view found at the call.
+pub(crate) fn clear_uav(
+    this: This,
+    view: Option<crate::descriptor::View>,
+    values: crate::draw::UavClear,
+    count: u32,
+    rects: *const Rect,
+) {
+    #[cfg(windows)]
+    {
+        let Some(view) = view else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("an unordered access clear whose handle names no view: left out"));
+            return;
+        };
+        let rects: &[windows::Win32::Foundation::RECT] = if count > 0 && !rects.is_null() {
+            // SAFETY: the title passes `count` rectangles, laid out as the host's.
+            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+        } else {
+            &[]
+        };
+        with_state(this, |list, state| state.clear_uav(list, &view, values, rects));
+    }
+    #[cfg(not(windows))]
+    let _ = (this, view, values, count, rects);
+}
+
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
@@ -2259,7 +2331,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2300,6 +2372,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds

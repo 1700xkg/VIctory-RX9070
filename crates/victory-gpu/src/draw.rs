@@ -241,6 +241,17 @@ fn write_skip() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
 }
 
+/// What a clear of an unordered access view writes ([`State::clear_uav`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum UavClear {
+    Uint([u32; 4]),
+    Float([f32; 4]),
+}
+
+/// Unordered access views cleared on the card since the start (logged at
+/// every power of two).
+static UAV_CLEARS: AtomicU64 = AtomicU64::new(0);
+
 /// A run of indirect records clamped in one pass ([`windows`]): the host
 /// copy they came from (its number), their kind and stride, the offset of
 /// the first in that copy, how many, and the list's scratch buffer that
@@ -1530,34 +1541,11 @@ impl State {
         true
     }
 
-    /// A descriptor a shader reads through a table: its host slot made if
-    /// it changed, constant data copied, textures made readable.
-    /// What draws and dispatches share: heaps, our root signature, the
-    /// pipeline, and per stage the user data, root views and the
-    /// descriptors its tables hold.
-    /// False if the draw or dispatch must not run: a root SRV it reads
-    /// could not be given a view.
-    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        let l = &list.list;
-        // Textures picked by index, before anything asks for them.
-        self.early_textures(list, p, compute);
-        if crate::host::walls_trace() {
-            self.walls_census(p, compute);
-        }
-        // A list without a view heap: one of the title's for the views the
-        // host itself puts into heap slots.
-        if self.heaps[0] == 0
-            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
-            && let Some(heap) = crate::descriptor::lent_heap()
-        {
-            once!("a dispatch without a view heap that needs one gets the title's");
-            self.heaps[0] = heap;
-        }
-        // Heaps first: a root signature with directly indexed heaps must be
-        // set after them, with both a view heap and a sampler heap bound.
-        // (`VICTORY_FALLBACK_HEAPS=1`, codec-d/cool_fox 641835a4: a host
-        // heap of one slot for one the title did not set; else only those it
-        // set, as before.)
+    /// Binds the host heaps behind the title heaps the list has set, if they
+    /// are not bound yet (`VICTORY_FALLBACK_HEAPS=1`, codec-d/cool_fox
+    /// 641835a4: a host heap of one slot for one the title did not set; else
+    /// only those it set, as before). Root signatures are set again after.
+    fn set_host_heaps(&mut self, list: &HostList) {
         let fallback = crate::host::fallback_heaps();
         if (fallback && !self.host_heaps_set) || self.host_heaps != self.heaps {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
@@ -1592,12 +1580,114 @@ impl State {
             }
             if !heaps.is_empty() {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { list.list.SetDescriptorHeaps(&heaps) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
+    }
+
+    /// `ClearUnorderedAccessViewUint` / `ClearUnorderedAccessViewFloat`: the
+    /// unordered access view `view` (what the title's descriptor named at
+    /// the call) gets `values` in every element, in `rects` (none: all of
+    /// it), in its place in the list. The title's FidelityFX upscaler
+    /// resets its state this way; without it the call failed and the reset
+    /// never happened.
+    ///
+    /// D3D12 asks for the view twice, in a heap the card does not see and in
+    /// the view heap bound to the list: it is made once
+    /// ([`crate::descriptor::host::cpu_view`]) and copied into a dynamic
+    /// slot of the list's view heap, which the list holds until it has run.
+    /// What the clear writes is treated as a shader's write through the
+    /// view ([`readable`]): a buffer's range is brought up to date before and
+    /// goes back to title memory after, a texture becomes one the card
+    /// writes. A barrier on all unordered access follows, so that the
+    /// title's next dispatch sees the values.
+    pub(crate) fn clear_uav(&mut self, list: &HostList, view: &View, values: UavClear, rects: &[RECT]) {
+        if !matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+            once!("an unordered access clear of a view that is no unordered access view: left out");
+            return;
+        }
+        if self.heaps[0] == 0
+            && let Some(heap) = crate::descriptor::lent_heap()
+        {
+            once!("an unordered access clear in a list without a view heap gets the title's");
+            self.heaps[0] = heap;
+        }
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+            once!("an unordered access clear without a view heap: left out");
+            return;
+        };
+        let stores = STORES.replace(true);
+        readable(list, ResourceType::Uav, view);
+        STORES.set(stores);
+        let Some((cpu, target)) = crate::descriptor::host::cpu_view(view) else {
+            once!(?view, "an unordered access clear of a view the host cannot make: left out");
+            return;
+        };
+        let Some(index) = host.dynamic(1) else {
+            once!("an unordered access clear without a free dynamic slot: left out");
+            return;
+        };
+        self.dynamic.push((std::ptr::from_ref(heap) as usize, index, 1));
+        host.copy_in(index, cpu, &target);
+        self.set_host_heaps(list);
+        let gpu = host.gpu_handle(index);
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: an open list with the slot's heap bound; both descriptors
+        // view `target`, a live resource the slot holds.
+        unsafe {
+            match values {
+                UavClear::Uint(v) => list.list.ClearUnorderedAccessViewUint(gpu, cpu, &target, &v, rects),
+                UavClear::Float(v) => list.list.ClearUnorderedAccessViewFloat(gpu, cpu, &target, &v, rects),
+            }
+            list.list.ResourceBarrier(&[barrier]);
+        }
+        let n = UAV_CLEARS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(n, uint = matches!(values, UavClear::Uint(_)), "unordered access views cleared on the card so far");
+        }
+    }
+
+    /// A descriptor a shader reads through a table: its host slot made if
+    /// it changed, constant data copied, textures made readable.
+    /// What draws and dispatches share: heaps, our root signature, the
+    /// pipeline, and per stage the user data, root views and the
+    /// descriptors its tables hold.
+    /// False if the draw or dispatch must not run: a root SRV it reads
+    /// could not be given a view.
+    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let l = &list.list;
+        // Textures picked by index, before anything asks for them.
+        self.early_textures(list, p, compute);
+        if crate::host::walls_trace() {
+            self.walls_census(p, compute);
+        }
+        // A list without a view heap: one of the title's for the views the
+        // host itself puts into heap slots.
+        if self.heaps[0] == 0
+            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
+            && let Some(heap) = crate::descriptor::lent_heap()
+        {
+            once!("a dispatch without a view heap that needs one gets the title's");
+            self.heaps[0] = heap;
+        }
+        // Heaps first: a root signature with directly indexed heaps must be
+        // set after them, with both a view heap and a sampler heap bound.
+        self.set_host_heaps(list);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {

@@ -499,6 +499,14 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// A clear of an unordered access view: the view as it was at the call.
+const CLEAR_UAV: u64 = after(17);
+
+/// Words of a view written into a stream by value ([`clear_uav`]).
+const VIEW_WORDS: usize = size_of::<crate::descriptor::View>().div_ceil(8);
+// Copied as bytes and read back once: plain data, nothing to drop.
+const _: () = assert!(!std::mem::needs_drop::<crate::descriptor::View>());
+const _: () = assert!(align_of::<crate::descriptor::View>() <= 8);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -675,6 +683,71 @@ extern "system" fn clear_dsv(
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
 }
+/// The view a clear names is found at the call ([`super::uav_clear_view`]):
+/// its slot may be written again before the stream is run.
+fn clear_uav(this: This, gpu: u64, cpu: u64, values: crate::draw::UavClear, count: u32, rects: *const Rect) {
+    let Some(view) = super::uav_clear_view(gpu, cpu) else {
+        return;
+    };
+    let count = if rects.is_null() { 0 } else { count };
+    put_clear_uav(front(this), &view, values, count, rects);
+}
+/// [`CLEAR_UAV`]'s words: count, whether float; the view, the values' bits,
+/// the rectangles.
+fn put_clear_uav(front: &mut Front, view: &crate::descriptor::View, values: crate::draw::UavClear, count: u32, rects: *const Rect) {
+    let (float, bits) = match values {
+        crate::draw::UavClear::Uint(v) => (0, v),
+        crate::draw::UavClear::Float(v) => (1, v.map(f32::to_bits)),
+    };
+    front.put_with(
+        CLEAR_UAV,
+        &[u64::from(count), float],
+        &[bytes_of(view, 1), bytes_of(bits.as_ptr(), 4), bytes_of(rects, count as usize)],
+    );
+}
+/// What [`put_clear_uav`] wrote, from a call's words: the view, the values,
+/// and the rectangles (null for none) and their count.
+fn read_clear_uav(w: &[u64]) -> (crate::descriptor::View, crate::draw::UavClear, *const Rect, u32) {
+    let n = w[0] as usize;
+    // SAFETY: a view written by value by `put_clear_uav`; plain data.
+    let view = unsafe { at_or::<crate::descriptor::View>(w, 2).read_unaligned() };
+    // SAFETY: four values' bits after it.
+    let bits = unsafe { at_or::<[u32; 4]>(w, 2 + VIEW_WORDS).read_unaligned() };
+    let values = if w[1] != 0 {
+        crate::draw::UavClear::Float(bits.map(f32::from_bits))
+    } else {
+        crate::draw::UavClear::Uint(bits)
+    };
+    (view, values, at(w, 2 + VIEW_WORDS + 2, n), n as u32)
+}
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    _resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: the title passes four values (null is tolerated).
+    if let Some(&v) = unsafe { values.as_ref() } {
+        clear_uav(this, gpu, cpu, crate::draw::UavClear::Uint(v), count, rects);
+    }
+}
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    _resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    // SAFETY: as above.
+    if let Some(&v) = unsafe { values.as_ref() } {
+        clear_uav(this, gpu, cpu, crate::draw::UavClear::Float(v), count, rects);
+    }
+}
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -796,6 +869,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at(w, 3 + RECORD, n),
                 );
             }
+            CLEAR_UAV => {
+                let (view, values, rects, count) = read_clear_uav(w);
+                super::clear_uav(list, Some(view), values, count, rects);
+            }
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
@@ -832,7 +909,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -868,6 +945,8 @@ const MINE: [(usize, *const ()); 50] = [
     (50, targets as *const ()),
     (51, clear_dsv as *const ()),
     (52, clear_rtv as *const ()),
+    (53, clear_uav_uint as *const ()),
+    (54, clear_uav_float as *const ()),
     (59, execute_indirect as *const ()),
     (60, copy_memory as *const ()),
     (68, depth_bounds as *const ()),
@@ -927,6 +1006,39 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    /// A clear of an unordered access view comes out of a stream as it went
+    /// in: the view, the values (floats bit for bit), the rectangles.
+    #[test]
+    fn an_unordered_access_clear_gives_back_what_was_written() {
+        use crate::descriptor::View;
+        use crate::draw::UavClear;
+        let mut desc = [0u32; 10];
+        desc[1] = 1;
+        desc[2] = 0x40;
+        let view = View::Unordered(0x1234_5678, 0, Some(desc));
+        let given = [Rect { left: 1, top: 2, right: 3, bottom: 4 }, Rect { left: -5, top: 6, right: 7, bottom: 8 }];
+        for (values, rects, count) in [
+            (UavClear::Uint([0, 1, u32::MAX, 7]), std::ptr::null(), 0),
+            (UavClear::Float([0.5, -1.0, f32::MIN_POSITIVE, 3.0e9]), given.as_ptr(), 2),
+        ] {
+            let mut f = Front::default();
+            f.recording = Some(Arc::new(Recording::new(0)));
+            put_clear_uav(&mut f, &view, values, count, rects);
+            let s = std::mem::take(&mut f.words);
+            assert_eq!((s[0] & 0xffff, (s[0] >> 16) as usize), (CLEAR_UAV, s.len() - 1));
+            let (back, got, at, n) = read_clear_uav(&s[1..]);
+            assert_eq!((back, got, n), (view.clone(), values, count));
+            if count == 0 {
+                assert!(at.is_null());
+            } else {
+                // SAFETY: what was written just now.
+                let back = unsafe { std::slice::from_raw_parts(at, n as usize) };
+                let corners = |r: &[Rect]| r.iter().map(|r| (r.left, r.top, r.right, r.bottom)).collect::<Vec<_>>();
+                assert_eq!(corners(back), corners(&given));
+            }
+        }
     }
 
     /// A view's record is the one at the call, also if its slot is written

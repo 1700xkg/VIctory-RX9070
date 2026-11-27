@@ -2853,6 +2853,15 @@ impl HostHeap {
         })
     }
 
+    /// Makes slot `index` (a dynamic one) the descriptor at `from`, in a heap
+    /// the card does not see ([`cpu_view`]), which views `resource`: the
+    /// same descriptor in both places, for calls that take both.
+    pub(crate) fn copy_in(&self, index: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
+        self.copy_from(index, from);
+        self.clear_twin(index);
+        self.keep(index, Some(resource.clone()));
+    }
+
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
@@ -4301,6 +4310,57 @@ fn constant_twinned(
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
+}
+
+/// Slots of [`cpu_view`]'s heap, taken in turn.
+const CPU_VIEWS: u32 = 1024;
+
+/// Makes the host descriptor for `view` in a slot of a heap the card does
+/// not see, for a list call that takes one there (the clears of unordered
+/// access views): the slot and the host resource it views, or `None` if the
+/// host cannot make it or it views nothing. D3D12 reads such a descriptor
+/// when the call is recorded, so the slot is good until then; the slots are
+/// taken in turn, [`CPU_VIEWS`] of them.
+pub(crate) fn cpu_view(view: &View) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+    struct Ring {
+        start: usize,
+        step: usize,
+        next: std::sync::atomic::AtomicU32,
+        _heap: ID3D12DescriptorHeap,
+    }
+    // SAFETY: descriptor heaps are free-threaded; a slot is written by the
+    // thread that took it, which records the call right after.
+    unsafe impl Send for Ring {}
+    // SAFETY: as above.
+    unsafe impl Sync for Ring {}
+    static RING: std::sync::OnceLock<Option<Ring>> = std::sync::OnceLock::new();
+    let ring = RING
+        .get_or_init(|| {
+            let host = host()?;
+            // SAFETY: plain heap creation and queries.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: CPU_VIEWS,
+                        ..Default::default()
+                    })
+                    .inspect_err(|e| tracing::warn!(error = %e, "no heap for the views of unordered access clears"))
+                    .ok()?;
+                Some(Ring {
+                    start: heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    step: host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+                    next: std::sync::atomic::AtomicU32::new(0),
+                    _heap: heap,
+                })
+            }
+        })
+        .as_ref()?;
+    let slot = ring.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % CPU_VIEWS;
+    let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: ring.start + slot as usize * ring.step };
+    let resource = make(view, at).flatten()?;
+    Some((at, resource))
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
