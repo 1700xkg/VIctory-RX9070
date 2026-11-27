@@ -76,3 +76,6 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Runtime packages made by scripts/package-rx9070.ps1
+/dist/

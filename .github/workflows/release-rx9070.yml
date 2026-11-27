@@ -1,0 +1,38 @@
+name: Release (RX 9070 runtime)
+
+# Pushing a tag rx9070-v* builds victory.exe (diag profile, diagnostics feature) and publishes
+# VIctory-RX9070-<tag>-win64.zip + SHA256SUMS.txt as a GitHub release. XKG Launcher 2 downloads
+# that zip and checks it against SHA256SUMS.txt before unpacking.
+on:
+  push:
+    tags: ['rx9070-v*']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      # The version and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package-rx9070.ps1 -Tag "${{ github.ref_name }}"
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          gh release create $tag "dist/VIctory-RX9070-$tag-win64.zip" "dist/SHA256SUMS.txt" `
+            --title "VIctory-RX9070 $tag" `
+            --notes "Runtime for XKG Launcher 2 (RX 9070). Built by GitHub Actions from $env:GITHUB_SHA. Check the zip against SHA256SUMS.txt. GPL-3.0; see LICENSE and README.md for credits."
